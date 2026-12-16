@@ -4,6 +4,12 @@
 
 [Windows](#windows) · [Unix](#unix) · [Python](#python) · [运行截图](#运行截图) · [命令行参考](#命令行参考)
 
+## v1.1.0 更新
+
+新增 `TLS 1.3 + X25519` 和 `Negotiated group`。要确认两项能否同时使用，请直接看组合行。前两项各自通过，可能来自两次不同的握手。
+
+已有八个检查名称、命令行入口和退出码保持不变。读取 JSON 时请按名称获取字段，避免依赖条目顺序或总数。仅当 `checks["TLS 1.3 + X25519"]["level"]` 为 `ok` 时，才确认同一次握手成功协商了该组合。
+
 ## 获取项目
 
 [下载 ZIP](https://github.com/janusdjg/tls-checker/archive/refs/heads/main.zip) 并解压，进入包含 `tls-checker.py` 的目录。使用 Git 的读者也可以直接克隆项目。
@@ -67,6 +73,8 @@ python tls-checker.py localhost:8443 --cafile ./ca.pem
 
 ## 运行截图
 
+以下保留原版实测截图。v1.1.0 还会在 X25519 下方显示组合检查和初次握手的协商组。
+
 ![树莓派终端中依次检查 www.nvidia.cn、www.nvidia.com 和 www.microsoft.com 的 TLS、OCSP、HTTP/2 与 CDN 结果](docs/images/tls-checker.png)
 
 图中第一个站点在本次握手中没有返回 OCSP 响应，后两个站点返回了状态为 `good` 的响应。`unverified` 表示程序没有验证这两份响应的签名。实际结果可能随时间和接入节点变化。
@@ -74,7 +82,7 @@ python tls-checker.py localhost:8443 --cafile ./ca.pem
 ## 命令行参考
 
 ~~~text
-tls-checker [-h] [--timeout SECONDS] [--cafile FILE] [--json] [--no-color] hostname[:port]
+tls-checker [-h] [--version] [--timeout SECONDS] [--cafile FILE] [--json] [--no-color] hostname[:port]
 ~~~
 
 | 参数 | 含义 |
@@ -84,9 +92,10 @@ tls-checker [-h] [--timeout SECONDS] [--cafile FILE] [--json] [--no-color] hostn
 | `--cafile FILE` | 用指定的 PEM 文件验证证书链，适用于自建 CA。只传入可信的根证书或证书包，无需私钥。 |
 | `--json` | 输出结构化 JSON，适合脚本读取。 |
 | `--no-color` | 禁用 ANSI 颜色。设置环境变量 `NO_COLOR` 或重定向输出也会关闭颜色。 |
+| `--version` | 显示程序版本并退出。 |
 | `-h`、`--help` | 打印帮助并退出。 |
 
-工具只选用系统解析的第一个地址。通常建立两次 TLS 连接，必要时增加一次 X25519 复测。证书验证通过后会向同一地址发送一次 `HEAD /`。不跟随重定向，不扫描地址段。
+工具只选用系统解析的第一个地址。默认握手和证书验证各使用一次连接，必要时增加最多三次限定条件的复测。证书验证通过后会向同一地址发送一次 `HEAD /`。不跟随重定向，不扫描地址段。
 
 ### 在脚本中读取结果
 
@@ -109,15 +118,39 @@ if ($code -in 0, 1) {
 ## 如何解读
 
 - 证书由 Python 使用系统信任库或指定 PEM 文件验证证书链、有效期和主机名。证书验证独立使用 HTTP/1.1 的 TLS 连接，服务器可能按 ALPN 或客户端选择不同证书。
-- TLS 版本和 HTTP/2 按 OpenSSL 实际协商结果显示，h2 表示 ALPN 已协商，不验证完整 HTTP/2 请求。
-- 若第一次没协商到独立 X25519，会另做一次仅提供 X25519 的握手。混合组 X25519MLKEM768 本身不足以证明支持独立 X25519。
+- `protocol` 和 `Negotiated group` 记录首次 OpenSSL 握手的实际协议和密钥交换组。复测不会覆盖它们。HTTP/2 依据首次握手的 ALPN 判断，不发送完整的 HTTP/2 请求。
+- `TLS 1.3 support` 在首次握手未选用 TLS 1.3 时，会限定 TLS 1.3 复测。收到明确的协议版本拒绝才标为不支持。
+- `X25519 support` 表示有一次握手使用了独立 X25519。混合组 `X25519MLKEM768` 不计入成功。必要时会用 TLS 1.2 单独复核。
+- `TLS 1.3 + X25519` 只认可一次成功握手同时满足两个条件。已有充分证据时复用结果，否则在 TLS 1.3 仍可能可用时限定版本和组复测。
 - OCSP 只报告本次握手收到的装订响应和其中声明的状态。未验证 OCSP 签名、证书对应关系和时效。未收到响应不能代表所有节点。证书验证通过也不保证未吊销。
 - CDN 根据经证书验证的 HEAD / 响应头判断，不跟随重定向。Cloudflare 参考 CF-Ray、Server，Amazon CloudFront 参考 X-Amz-Cf-* 等，Fastly 参考 Fastly 专用头等。响应头可能被移除或伪造。Not detected 表示未发现特征，Unknown 表示无法判断。测试不会访问额外的供应商诊断路径。
 - 彩色标记和 JSON 的 level 分别为 ok、warn、bad、unknown。单项结果只适用于本次连接。
 
+### 复测结果与异常
+
+| 级别 | 在版本和曲线检查中的含义 |
+| --- | --- |
+| `ok` | 从成功握手中观察到了所需的版本或密钥交换组。 |
+| `bad` | 对端明确拒绝限定的 TLS 1.3 版本，该版本下的组合也无法成立。 |
+| `warn` | 握手遭到拒绝，具体原因不明确。不可据此断言某条曲线不受支持。 |
+| `unknown` | 超时、网络错误、本地 OpenSSL 参数不可用、输出无法识别，或不同握手证据不一致。 |
+
+首次握手失败时命令以 2 退出。错误信息中会提示原因，例如 `[timeout]`、`[network]`、`[local_openssl]` 或 `[handshake]`。仅复测失败时保留其他已取得的结果，查看对应行的 `detail` 即可。
+
 ## 离线自测
 
 在 Windows 上运行 `python test_local.py`，在 Unix 上运行 `python3 test_local.py`。仅在本机回环接口临时启动 HTTPS 服务，生成一次性证书并自动清理。测试覆盖 TLS 1.2、TLS 1.3、ALPN、X25519、可信和不可信证书、模拟 CDN 响应头及 OCSP 文本解析。测试中的 Cloudflare 标记来自模拟响应头。
+
+自测会启动以下四种本地服务。表中的“未确认”表示受限握手没有提供成功证据。
+
+| 服务配置 | TLS 1.3 | 独立 X25519 | TLS 1.3 + X25519 |
+| --- | --- | --- | --- |
+| TLS 1.3 / X25519 | 通过 | 通过 | 通过 |
+| TLS 1.3 / P-256 | 通过 | 未确认 | 未确认 |
+| TLS 1.2 / X25519 | 不支持 | 通过 | 不支持 |
+| TLS 1.2 / P-256 | 不支持 | 未确认 | 不支持 |
+
+另有模拟测试覆盖跨版本误判、混合组识别、超时和 OpenSSL 错误。例如仅 TLS 1.2 允许 X25519、TLS 1.3 只接受 P-256 时，两项独立检查可同时通过，组合必须保持未确认。
 
 ## 常见问题
 

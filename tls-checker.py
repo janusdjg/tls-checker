@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single-site TLS and HTTPS diagnostics. Python 3.9+, OpenSSL 1.1.1+."""
 import argparse
+from dataclasses import dataclass
 import http.client
 import json
 import os
@@ -12,7 +13,9 @@ import ssl
 import subprocess
 import sys
 
+VERSION = "1.1.0"
 LABELS = ["Certificate valid", "TLS 1.3 support", "X25519 support",
+          "TLS 1.3 + X25519", "Negotiated group",
           "OCSP Stapling support", "HTTP/2 (H2) support",
           "Cloudflare CDN", "Amazon CDN", "Fastly CDN"]
 GIT = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git"
@@ -53,19 +56,123 @@ def handshake(exe, name, dest, timeout, *extra):
     # 参数通过数组传递，不经 shell 解析。extra 只来自程序内部。
     cmd = [exe, "s_client", "-connect", dest, "-servername", name, "-alpn",
            "h2,http/1.1", "-status", "-no_ign_eof", *extra]
-    p = subprocess.run(cmd, input=b"", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       timeout=timeout)
-    return p.stdout.decode("ascii", "replace")
+    try:
+        proc = subprocess.run(cmd, input=b"", stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return Probe(error="timeout")
+    except OSError:
+        return Probe(error="local_openssl")
+    return parse_probe(proc.stdout.decode("ascii", "replace"), proc.returncode)
 
 
-def negotiated(log):
-    """从握手摘要提取协议版本，排除无密码套件的失败连接。
+# error 为空时才允许使用本次握手作为能力证据。失败日志中也可能出现版本号。
+@dataclass(frozen=True)
+class Probe:
+    version: str = ""
+    group: str = ""
+    log: str = ""
+    error: str = ""
 
-    不能搜索任意 TLS 字符串，诊断日志可能包含客户端尝试过的版本。"""
-    match = re.search(r"(?:New, |Reused, |Protocol\s*:\s*|Protocol version: )(TLSv1(?:\.[0-3])?)\b", log)
-    if not match or "Cipher is (NONE)" in log or "Cipher is 0000" in log:
-        return None
-    return match[1]
+
+ERRORS = {
+    "timeout": "Connection timed out",
+    "network": "Network connection failed",
+    "local_openssl": "Local OpenSSL unavailable or option/group disabled",
+    "protocol_version": "Peer rejected protocol version",
+    "handshake": "TLS handshake rejected (cause uncertain)",
+    "transport": "Connection closed during TLS exchange",
+    "openssl_error": "OpenSSL exited with an error",
+    "unrecognized": "Unrecognized OpenSSL handshake summary",
+    "unexpected_version": "Unexpected protocol in constrained handshake",
+    "group_unknown": "Requested group not confirmed",
+}
+
+
+def parse_probe(log, code):
+    """识别明确的对端告警、本地错误和传输异常，不把一般失败解释成不支持。"""
+    patterns = [
+        ("local_openssl", r"unknown option|unrecognized option|unknown group|error setting|"
+                          r"cannot be set|no protocols available|no ciphers available|"
+                          r"ssl_conf_cmd.*failed|unsupported protocol"),
+        ("protocol_version", r"alert protocol version|alert number 70\b"),
+        ("timeout", r"timed out|connect:errno=(?:110|10060)\b"),
+        ("network", r"connection refused|network is unreachable|connect:errno=[1-9]|"
+                    r"bio_connect:|no route to host|connection reset"),
+        ("handshake", r"alert handshake failure|alert number 40\b|no shared cipher|"
+                      r"no suitable key share|alert illegal parameter|alert internal error"),
+        ("transport", r"unexpected eof|read:errno=[1-9]|write:errno=[1-9]"),
+    ]
+    for reason, pattern in patterns:
+        if re.search(pattern, log, re.I):
+            return Probe(error=reason)
+    if code:
+        return Probe(error="openssl_error")
+    version = re.search(r"^(?:New, |Reused, |\s*Protocol(?: version)?\s*:\s*)"
+                        r"(TLSv1(?:\.[0-3])?)\b", log, re.M)
+    if not version or re.search(r"Cipher (?:is |: *)\(?(?:NONE|0000)\b", log):
+        return Probe(error="unrecognized")
+    # OpenSSL 版本之间的字段名不同。整组提取后精确比较，避免将混合组算作 X25519。
+    group = re.search(r"^(?:(?:Server|Peer) Temp Key|Negotiated TLS1\.3 group|"
+                      r"Negotiated group):\s*(?:ECDH,\s*)?([a-zA-Z0-9_.+-]+)", log, re.M)
+    return Probe(version[1], group[1] if group else "", log)
+
+
+def capabilities(first, retry):
+    """组合必须出自一条成功的 TLS 1.3 连接，绝不拼接两次握手。
+
+    默认握手未协商 TLS 1.3 时先单独验证版本。若 TLS 1.3 可用或尚不确定，
+    仅在缺少同次握手证据时强制指定组合。最后按需在旧版本下复核独立 X25519。
+    """
+    def has_x(probe):
+        return not probe.error and probe.group.upper() == "X25519"
+
+    def forced(flag, version, x=False):
+        options = [flag]
+        if x:
+            options.extend(["-groups", "X25519"])
+        result = retry(*options)
+        if result.error:
+            return result
+        if result.version != version:
+            return Probe(error="unexpected_version")
+        if x and not has_x(result):
+            return Probe(error="group_unknown")
+        return result
+
+    def outcome(probe, strict_version=False):
+        if not probe.error:
+            return "ok", "Supported"
+        if strict_version and probe.error == "protocol_version":
+            return "bad", "Not supported (peer rejected TLS 1.3)"
+        if probe.error == "handshake":
+            return "warn", "Not confirmed: " + ERRORS[probe.error]
+        return "unknown", ERRORS[probe.error]
+
+    tls = first if first.version == "TLSv1.3" else forced("-tls1_3", "TLSv1.3")
+    combo = tls
+    if tls.error != "protocol_version" and not has_x(tls):
+        combo = forced("-tls1_3", "TLSv1.3", True)
+        if not combo.error:
+            tls = combo
+
+    # 即使组合握手失败，也不能据此排除低版本 TLS 中支持 X25519 的可能。
+    if has_x(first) or has_x(combo):
+        x = ("ok", "Supported")
+    else:
+        older = forced("-tls1_2", "TLSv1.2", True)
+        if has_x(older):
+            x = ("ok", "Supported (TLS 1.2)")
+        else:
+            # 两次均有明确拒绝时沿用旧版 warn。若有任何一次是环境或网络异常，
+            # 给出 unknown，避免将客户端错误归因于远端。
+            refused = {"handshake", "protocol_version"}
+            level = "warn" if {combo.error, older.error} <= refused else "unknown"
+            x = (level, f"Not confirmed (TLS 1.3: {ERRORS[combo.error]}, "
+                        f"TLS 1.2: {ERRORS[older.error]})")
+    group = ("ok", first.group) if first.group else ("unknown", "Not reported")
+    # 若版本检查已成功，但仅指定曲线后收到版本告警，证据矛盾，应保留疑问。
+    return [outcome(tls, True), x, outcome(combo, tls.error == "protocol_version"), group]
 
 
 def stapling(log):
@@ -129,7 +236,7 @@ def web(name, port, address, timeout, ca):
 
 
 def check(args):
-    """协调各次连接，将八个结果按固定顺序映射到终端与 JSON 共用的字段。"""
+    """协调各次连接，将检查结果按固定顺序映射到终端与 JSON 共用的字段。"""
     name, port = endpoint(args.target)
     exe = openssl()
     # 仅解析一次并固定首个地址，避免多个连接因 DNS 轮询而切换节点。
@@ -137,24 +244,19 @@ def check(args):
     address = records[0][4][0]
     # OpenSSL 要求 IPv6 地址带方括号。Python 的 socket 接收裸地址。
     dest = f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
-    log = handshake(exe, name, dest, args.timeout)
-    ver = negotiated(log)
-    if not ver:
-        raise ValueError("TLS handshake failed or protocol not recognized at " + dest)
-    tls = ("ok", "Supported") if ver == "TLSv1.3" else ("bad", "Negotiated " + ver)
+
+    def probe(*flags):
+        return handshake(exe, name, dest, args.timeout, *flags)
+
+    first = probe()
+    if first.error:
+        raise ValueError(f"{dest} [{first.error}] {ERRORS[first.error]}")
+    details = capabilities(first, probe)
+    log = first.log
     h2 = ("ok", "Supported") if re.search(r"ALPN protocol: h2\b", log) else ("warn", "Not negotiated")
-    x = ("ok", "Supported")
-    # 混合组 X25519MLKEM768 无法证明单独支持 X25519。必要时仅提供后者复测。
-    if not re.search(r"Temp Key:\s*X25519\b", log, re.I):
-        try:
-            only = handshake(exe, name, dest, args.timeout, "-groups", "X25519")
-            if not negotiated(only) or not re.search(r"Temp Key:\s*X25519\b", only, re.I):
-                x = ("warn", "Not confirmed (X25519 only)")
-        except subprocess.TimeoutExpired:
-            x = ("unknown", "Timeout")
     cert, providers = web(name, port, address, args.timeout, args.cafile)
-    rows = [cert, tls, x, stapling(log), h2] + providers
-    return dict(target=f"{name}:{port}", ip=address, protocol=ver,
+    rows = [cert, *details, stapling(log), h2] + providers
+    return dict(target=f"{name}:{port}", ip=address, protocol=first.version,
                 checks={k:dict(level=v, detail=d) for k,(v,d) in zip(LABELS, rows)})
 
 
@@ -183,6 +285,7 @@ def display(data, plain):
 def main():
     """解析命令行并返回进程退出码。证书验证结果与其他诊断项分开处理。"""
     p = argparse.ArgumentParser(prog="tls-checker", description=__doc__)
+    p.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     p.add_argument("target", help="hostname[:port] (default 443)")
     p.add_argument("--timeout", type=int, choices=range(1,121), metavar="SECONDS", default=8, help="per operation, 1-120 (default 8)")
     p.add_argument("--cafile", help="custom PEM trust bundle")

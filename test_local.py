@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, call, patch
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -32,15 +33,14 @@ class Server(HTTPServer):
 
 
 @contextmanager
-def local_site(cert, key, modern):
+def local_site(cert, key, modern, group):
     """分配随机端口，确保任何断言失败后也能停止服务。"""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)
     ctx.set_alpn_protocols(["h2", "http/1.1"] if modern else ["http/1.1"])
-    if not modern:
-        # 旧配置主动限制协议与曲线，用来验证客户端不会误报 X25519。
-        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_ecdh_curve("prime256v1")
+    # 独立控制版本与曲线，覆盖两者只支持其一的配置。
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3 if modern else ssl.TLSVersion.TLSv1_2
+    ctx.set_ecdh_curve(group)
     with Server(("localhost", 0), Handler) as http:
         http.socket = ctx.wrap_socket(http.socket, server_side=True)
         worker = threading.Thread(target=http.serve_forever, daemon=True)
@@ -103,19 +103,103 @@ class CheckerTests(unittest.TestCase):
                 "-addext", "subjectAltName=DNS:localhost",
             ], check=True, env=env, stderr=subprocess.PIPE)
             for modern in (True, False):
-                with self.subTest(modern=modern), local_site(cert, key, modern) as target:
-                    trusted = self.cli(target, 0, "--cafile", cert)
-                    self.assertEqual(trusted["protocol"], "TLSv1.3" if modern else "TLSv1.2")
-                    expected = ["ok", "ok", "ok"] if modern else ["bad", "warn", "warn"]
-                    # 协议、曲线、ALPN 取决于配置。两组都不装订 OCSP。
-                    tls, curve, alpn = expected
-                    self.assertEqual(
-                        [item["level"] for item in trusted["checks"].values()],
-                        ["ok", tls, curve, "warn", alpn, "warn", "unknown", "unknown"],
-                    )
-                    untrusted = self.cli(target, 1)["checks"]
-                    self.assertEqual(untrusted["Certificate valid"]["level"], "bad")
-                    self.assertEqual(untrusted["Cloudflare CDN"]["level"], "unknown")
+                for group in ("X25519", "prime256v1"):
+                    with self.subTest(modern=modern, group=group):
+                        with local_site(cert, key, modern, group) as target:
+                            self.check_site(target, cert, modern, group)
+
+    def check_site(self, target, cert, modern, group):
+        trusted = self.cli(target, 0, "--cafile", cert)
+        self.assertEqual(trusted["protocol"], "TLSv1.3" if modern else "TLSv1.2")
+        checks = trusted["checks"]
+        levels = {key: value["level"] for key, value in checks.items()}
+        x = group == "X25519"
+        self.assertEqual(levels, {
+            "Certificate valid": "ok",
+            "TLS 1.3 support": "ok" if modern else "bad",
+            "X25519 support": "ok" if x else "warn",
+            "TLS 1.3 + X25519": ("ok" if x else "warn") if modern else "bad",
+            "Negotiated group": "ok",
+            "OCSP Stapling support": "warn",
+            "HTTP/2 (H2) support": "ok" if modern else "warn",
+            "Cloudflare CDN": "warn",
+            "Amazon CDN": "unknown",
+            "Fastly CDN": "unknown",
+        })
+        self.assertEqual(checks["Negotiated group"]["detail"].upper() == "X25519", x)
+        untrusted = self.cli(target, 1)["checks"]
+        self.assertEqual(untrusted["Certificate valid"]["level"], "bad")
+        self.assertEqual(untrusted["Cloudflare CDN"]["level"], "unknown")
+
+
+Probe = APP["Probe"]
+capabilities = APP["capabilities"]
+parse_probe = APP["parse_probe"]
+
+
+class ProbeTests(unittest.TestCase):
+    """用模拟握手覆盖无法由同一 Python SSLContext 独立设置的情形。"""
+
+    def test_split_versions(self):
+        # TLS 1.3 只接受 P-256，TLS 1.2 才接受 X25519。两项成功，组合不可报绿。
+        retry = Mock(side_effect=[Probe(error="handshake"), Probe("TLSv1.2", "X25519")])
+        rows = capabilities(Probe("TLSv1.3", "P-256"), retry)
+        self.assertEqual([r[0] for r in rows], ["ok", "ok", "warn", "ok"])
+        self.assertEqual(retry.call_args_list, [call("-tls1_3", "-groups", "X25519"),
+                                               call("-tls1_2", "-groups", "X25519")])
+
+    def test_direct_evidence(self):
+        retry = Mock()
+        rows = capabilities(Probe("TLSv1.3", "X25519"), retry)
+        self.assertEqual(rows[2][0], "ok")
+        retry.assert_not_called()
+
+    def test_hybrid(self):
+        for label in ("Server Temp Key", "Peer Temp Key", "Negotiated TLS1.3 group"):
+            log = f"New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256\n{label}: X25519MLKEM768"
+            first = parse_probe(log, 0)
+            retry = Mock(return_value=Probe("TLSv1.3", "X25519"))
+            rows = capabilities(first, retry)
+            retry.assert_called_once_with("-tls1_3", "-groups", "X25519")
+            self.assertEqual(rows[3][1], "X25519MLKEM768")
+            self.assertEqual(rows[2][0], "ok")
+
+    def test_version_recheck(self):
+        retry = Mock(return_value=Probe("TLSv1.3", "X25519"))
+        rows = capabilities(Probe("TLSv1.2", "P-256"), retry)
+        retry.assert_called_once_with("-tls1_3")
+        self.assertEqual([r[0] for r in rows], ["ok"] * 4)
+
+    def test_wrong_version_cannot_confirm_combo(self):
+        retry = Mock(return_value=Probe("TLSv1.2", "X25519"))
+        rows = capabilities(Probe("TLSv1.3", "P-256"), retry)
+        self.assertEqual(rows[2][0], "unknown")
+
+    def test_environment_failure(self):
+        for error in ("network", "timeout", "local_openssl", "unrecognized"):
+            retry = Mock(return_value=Probe(error=error))
+            rows = capabilities(Probe("TLSv1.2", "P-256"), retry)
+            self.assertEqual([r[0] for r in rows[:3]], ["unknown"] * 3)
+            self.assertIn(APP["ERRORS"][error], rows[2][1])
+
+    def test_openssl_errors(self):
+        for message, code, expected in [
+            ("s_client: Unknown option: -groups", 1, "local_openssl"),
+            ("Call to SSL_CONF_cmd(-groups, X25519) failed", 1, "local_openssl"),
+            ("tlsv1 alert protocol version", 1, "protocol_version"),
+            ("sslv3 alert handshake failure", 1, "handshake"),
+            ("connect:errno=111", 1, "network"),
+            ("unexpected eof while reading", 1, "transport"),
+            ("New, TLSv1.3, Cipher is (NONE)", 0, "unrecognized"),
+            ("New, TLSv1.3, Cipher is TEST", 1, "openssl_error"),
+        ]:
+            with self.subTest(message=message):
+                self.assertEqual(parse_probe(message, code).error, expected)
+
+    def test_timeout(self):
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("openssl", 1)):
+            result = APP["handshake"]("openssl", "localhost", "127.0.0.1:443", 1)
+        self.assertEqual(result.error, "timeout")
 
 
 if __name__ == "__main__":
