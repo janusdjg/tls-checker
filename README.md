@@ -1,6 +1,7 @@
 # tls-checker
+**本程序由 Codex 独立开发完成。**
 
-按 [AceSheep 博客](https://blog.acesheep.com/p/xray-reality-protocol/) 中的命令和截图独立实现。用于检查单个 HTTPS 站点的 TLS 配置。请在有权测试的站点上使用。
+tls-checker 用于检查单个 HTTPS 站点的 TLS 配置，功能和界面参考了 [AceSheep 博客](https://blog.acesheep.com/p/xray-reality-protocol/) 中的命令和截图。请在有权测试的站点上使用。
 
 [Windows](#windows) · [Unix](#unix) · [Python](#python) · [运行截图](#运行截图) · [命令行参考](#命令行参考)
 
@@ -73,11 +74,9 @@ python tls-checker.py localhost:8443 --cafile ./ca.pem
 
 ## 运行截图
 
-以下保留原版实测截图。v1.1.0 还会在 X25519 下方显示组合检查和初次握手的协商组。
+![树莓派上运行 tls-checker v1.1.0，依次检查 dh2048.badssl.com、tls-v1-2.badssl.com 和 www.microsoft.com](docs/images/tls-checker.png)
 
-![树莓派终端中依次检查 www.nvidia.cn、www.nvidia.com 和 www.microsoft.com 的 TLS、OCSP、HTTP/2 与 CDN 结果](docs/images/tls-checker.png)
-
-图中第一个站点在本次握手中没有返回 OCSP 响应，后两个站点返回了状态为 `good` 的响应。`unverified` 表示程序没有验证这两份响应的签名。实际结果可能随时间和接入节点变化。
+在这次测试中，前两个 BadSSL 站点的组合检查分别遇到超时和握手拒绝，均未确认支持 `TLS 1.3 + X25519`。第三个站点 `www.microsoft.com` 首次握手协商到混合组 `X25519MLKEM768`，随后通过了独立 X25519 与 TLS 1.3 的组合验证。
 
 ## 命令行参考
 
