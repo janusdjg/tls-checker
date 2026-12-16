@@ -2,35 +2,74 @@
 
 按 [AceSheep 博客](https://blog.acesheep.com/p/xray-reality-protocol/) 中的命令和截图独立实现。用于检查单个 HTTPS 站点的 TLS 配置。请在有权测试的站点上使用。
 
+[Windows](#windows) · [Unix](#unix) · [Python](#python) · [运行截图](#运行截图) · [命令行参考](#命令行参考)
+
 ## 获取项目
 
-从 GitHub 下载 ZIP 后解压，或使用有仓库读取权限的账户克隆。首次运行可先执行文末的离线测试。
+[下载 ZIP](https://github.com/janusdjg/tls-checker/archive/refs/heads/main.zip) 并解压，进入包含 `tls-checker.py` 的目录。使用 Git 的读者也可以直接克隆项目。
 
 ~~~sh
 git clone https://github.com/janusdjg/tls-checker.git
 cd tls-checker
 ~~~
 
-项目入口包括 Linux 的 `tls-checker`、Windows 的 `tls-checker.cmd` 及两者共用的 `tls-checker.py`。使用启动脚本时请保留同目录的 Python 文件。无需管理员权限。
+**选择下面一种运行方式即可。** 三种方式都需要 Python 3.9 或更高版本，以及支持 X25519 的 OpenSSL 1.1.1 或更高版本。推荐使用 OpenSSL 3.x，无需安装第三方 Python 包。两个启动脚本都依赖同目录的 `tls-checker.py`。
 
-## 安装与运行
+## Windows
 
-需要 Python 3.9 以上和带 X25519 的 OpenSSL 1.1.1 以上，推荐使用受支持的 OpenSSL 3.x。无需 pip 包。先解压，再进入 tls-checker 目录。
-
-Windows PowerShell 下需要 python 命令。OpenSSL 可放入 PATH，也可使用默认安装位置的 Git for Windows 自带的版本。
+**在 PowerShell 中运行 `tls-checker.cmd`。** 确认 `python --version` 能显示版本。程序优先使用 PATH 中的 OpenSSL，也会查找默认安装位置的 Git for Windows 自带的 OpenSSL。
 
 ~~~powershell
 .\tls-checker.cmd example.com:443
-python tls-checker.py example.com --json
 ~~~
 
-Linux 和树莓派可用以下命令。Debian、Ubuntu、Raspberry Pi OS 如果缺少依赖，可先执行 `sudo apt update` 和 `sudo apt install python3 openssl ca-certificates`。如果解压后缺少执行权限，先运行 `chmod +x tls-checker`。
+需要将结果保存为 JSON 时，在 PowerShell 中执行以下命令。
+
+~~~powershell
+.\tls-checker.cmd example.com --json | Set-Content -Encoding utf8 report.json
+~~~
+
+## Unix
+
+**在 Linux 或树莓派终端中运行 `./tls-checker`。** 启动脚本使用 `python3`。在 Debian、Ubuntu 或 Raspberry Pi OS 上，如果缺少依赖，可执行以下命令。
+
+~~~sh
+sudo apt update
+sudo apt install python3 openssl ca-certificates
+~~~
+
+从 ZIP 解压后，如果脚本没有执行权限，先运行 `chmod +x tls-checker`。
 
 ~~~sh
 ./tls-checker example.com:443
-python3 tls-checker.py example.com --timeout 10 --no-color
-python3 tls-checker.py localhost:8443 --cafile ./ca.pem
 ~~~
+
+将超时设为 10 秒并关闭彩色输出。
+
+~~~sh
+./tls-checker example.com --timeout 10 --no-color
+~~~
+
+## Python
+
+**直接用解释器运行 `tls-checker.py`。** 适合使用虚拟环境、指定解释器或没有脚本执行权限的场景。以下示例使用 `python`，如果系统提供的命令是 `python3`，请替换命令开头的 `python`。
+
+~~~sh
+python tls-checker.py example.com:443
+python tls-checker.py example.com --json
+~~~
+
+检查使用内部证书的本地服务时，可指定受信任的 CA 文件。
+
+~~~sh
+python tls-checker.py localhost:8443 --cafile ./ca.pem
+~~~
+
+## 运行截图
+
+![树莓派终端中依次检查 www.nvidia.cn、www.nvidia.com 和 www.microsoft.com 的 TLS、OCSP、HTTP/2 与 CDN 结果](docs/images/tls-checker.png)
+
+图中第一个站点在本次握手中没有返回 OCSP 响应，后两个站点返回了状态为 `good` 的响应。`unverified` 表示程序没有验证这两份响应的签名。实际结果可能随时间和接入节点变化。
 
 ## 命令行参考
 
@@ -48,23 +87,6 @@ tls-checker [-h] [--timeout SECONDS] [--cafile FILE] [--json] [--no-color] hostn
 | `-h`、`--help` | 打印帮助并退出。 |
 
 工具只选用系统解析的第一个地址。通常建立两次 TLS 连接，必要时增加一次 X25519 复测。证书验证通过后会向同一地址发送一次 `HEAD /`。不跟随重定向，不扫描地址段。
-
-### 示例输出
-
-以下为本地模拟服务的示例。端口由操作系统分配，测试服务主动设置了模拟响应头。
-
-~~~text
---- Checking localhost:5216 ---  127.0.0.1
-Certificate valid:        ✓ Valid
-TLS 1.3 support:          ✓ Supported
-X25519 support:           ✓ Supported
-OCSP Stapling support:    ! No response sent
-HTTP/2 (H2) support:      ✓ Supported
-Cloudflare CDN:           ! Detected (headers)
-Amazon CDN:               ? Not detected
-Fastly CDN:               ? Not detected
-----------------------------------------------------------
-~~~
 
 ### 在脚本中读取结果
 
@@ -95,7 +117,7 @@ if ($code -in 0, 1) {
 
 ## 离线自测
 
-运行 python test_local.py（Linux 用 python3）。仅在本机回环接口临时启动 HTTPS 服务，生成一次性证书并自动清理。测试覆盖 TLS 1.2、TLS 1.3、ALPN、X25519、可信和不可信证书、模拟 CDN 响应头及 OCSP 文本解析。测试中的 Cloudflare 标记来自模拟响应头。
+在 Windows 上运行 `python test_local.py`，在 Unix 上运行 `python3 test_local.py`。仅在本机回环接口临时启动 HTTPS 服务，生成一次性证书并自动清理。测试覆盖 TLS 1.2、TLS 1.3、ALPN、X25519、可信和不可信证书、模拟 CDN 响应头及 OCSP 文本解析。测试中的 Cloudflare 标记来自模拟响应头。
 
 ## 常见问题
 
